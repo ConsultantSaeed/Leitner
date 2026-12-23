@@ -1,68 +1,75 @@
-# Leitner Box
+# React + TypeScript + Vite
 
-A client-side flashcard application based on the Leitner spaced-repetition system, built with React and TypeScript.
+This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
-## Overview
+Currently, two official plugins are available:
 
-The application helps users organize flashcards into decks and review them using a five-box Leitner system.
+- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
 
-It supports regular and timed study sessions, flashcard management, search and filtering, JSON import/export, and Cloze flashcards.
+## React Compiler
 
-All application data is stored locally in the browser using LocalStorage. No backend is required.
+The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
 
-## Technology Stack
+## Expanding the ESLint configuration
 
-- React
-- TypeScript
-- Vite
-- pnpm
-- Browser LocalStorage
+If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
 
-## Getting Started
+```js
+export default defineConfig([
+  globalIgnores(['dist']),
+  {
+    files: ['**/*.{ts,tsx}'],
+    extends: [
+      // Other configs...
 
-### Prerequisites
+      // Remove tseslint.configs.recommended and replace with this
+      tseslint.configs.recommendedTypeChecked,
+      // Alternatively, use this for stricter rules
+      tseslint.configs.strictTypeChecked,
+      // Optionally, add this for stylistic rules
+      tseslint.configs.stylisticTypeChecked,
 
-- Node.js
-- pnpm
+      // Other configs...
+    ],
+    languageOptions: {
+      parserOptions: {
+        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+        tsconfigRootDir: import.meta.dirname,
+      },
+      // other options...
+    },
+  },
+])
 
-### Installation
-
-Clone the repository and navigate to the project directory:
-
-```bash
-git clone <repository-url>
-cd <project-directory>
 ```
 
-Install dependencies:
+You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
 
-```bash
-pnpm install
+```js
+// eslint.config.js
+import reactX from 'eslint-plugin-react-x'
+import reactDom from 'eslint-plugin-react-dom'
+
+export default defineConfig([
+  globalIgnores(['dist']),
+  {
+    files: ['**/*.{ts,tsx}'],
+    extends: [
+      // Other configs...
+      // Enable lint rules for React
+      reactX.configs['recommended-typescript'],
+      // Enable lint rules for React DOM
+      reactDom.configs.recommended,
+    ],
+    languageOptions: {
+      parserOptions: {
+        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+        tsconfigRootDir: import.meta.dirname,
+      },
+      // other options...
+    },
+  },
+])
+
 ```
-
-### Run the Development Server
-
-```bash
-pnpm dev
-```
-
-Open the local URL displayed in the terminal.
-
-### Build for Production
-
-```bash
-pnpm build
-```
-
-## Project Documentation
-
-- `PRD.md` — Product requirements and planned features.
-- `AGENTS.md` — Instructions and development guidelines for AI coding agents.
-
-## Data Storage
-
-Application data is stored in the browser's LocalStorage. Data is therefore local to the browser and is not automatically synchronized across devices.
-
-## Project Status
-
-Under development.
