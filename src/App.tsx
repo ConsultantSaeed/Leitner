@@ -1,4 +1,11 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react'
 import {
   getDueCards,
   reviewFlashcard,
@@ -6,6 +13,7 @@ import {
 import type {
   Flashcard,
   StudyAnswerResult,
+  StudySessionMode,
 } from './models'
 import {
   createDefaultAppState,
@@ -18,12 +26,82 @@ import './App.css'
 
 type AppView = 'deck' | 'all'
 type CardFilter = 'all' | 'due' | 'not-due'
+type CardCreationMode = 'single' | 'cloze'
+
+interface ClozePlaceholder {
+  start: number
+  end: number
+  value: string
+}
+
+type ClozeParseResult =
+  | { ok: true; placeholders: ClozePlaceholder[] }
+  | { ok: false; error: string }
+
+const TIMED_CARD_SECONDS = 15
 
 const CARD_FILTER_OPTIONS: { value: CardFilter; label: string }[] = [
   { value: 'all', label: 'All cards' },
   { value: 'due', label: 'Due' },
   { value: 'not-due', label: 'Not due' },
 ]
+
+function parseClozeInput(input: string): ClozeParseResult {
+  const placeholders: ClozePlaceholder[] = []
+  let cursor = 0
+
+  while (cursor < input.length) {
+    const start = input.indexOf('[[', cursor)
+    const unmatchedClose = input.indexOf(']]', cursor)
+    if (unmatchedClose !== -1 && (start === -1 || unmatchedClose < start)) {
+      return { ok: false, error: 'Found a closing ]] without an opening [[.' }
+    }
+    if (start === -1) break
+
+    const endMarker = input.indexOf(']]', start + 2)
+    const nestedStart = input.indexOf('[[', start + 2)
+    if (endMarker === -1) {
+      return { ok: false, error: 'A cloze placeholder is missing its closing ]].' }
+    }
+    if (nestedStart !== -1 && nestedStart < endMarker) {
+      return { ok: false, error: 'Cloze placeholders cannot be nested.' }
+    }
+
+    const value = input.slice(start + 2, endMarker).trim()
+    if (!value) {
+      return { ok: false, error: 'Cloze placeholders cannot be empty.' }
+    }
+
+    placeholders.push({ start, end: endMarker + 2, value })
+    cursor = endMarker + 2
+  }
+
+  if (placeholders.length === 0) {
+    return {
+      ok: false,
+      error: 'Add at least one placeholder in [[double brackets]].',
+    }
+  }
+
+  return { ok: true, placeholders }
+}
+
+function makeClozeQuestion(
+  input: string,
+  placeholders: ClozePlaceholder[],
+  hiddenIndex: number,
+): string {
+  let question = ''
+  let cursor = 0
+
+  placeholders.forEach((placeholder, index) => {
+    question += input.slice(cursor, placeholder.start)
+    question += index === hiddenIndex ? '_____' : placeholder.value
+    cursor = placeholder.end
+  })
+
+  return question + input.slice(cursor)
+}
 
 function App() {
   const [initialLoad] = useState(() => loadAppState())
@@ -58,9 +136,18 @@ function App() {
   const [newDeckName, setNewDeckName] = useState('')
   const [showCardForm, setShowCardForm] = useState(false)
   const [editingCardId, setEditingCardId] = useState<string | null>(null)
+  const [cardCreationMode, setCardCreationMode] =
+    useState<CardCreationMode>('single')
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState('')
+  const [clozeText, setClozeText] = useState('')
   const [answerRevealed, setAnswerRevealed] = useState(false)
+  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null)
+  const timerDeadlineRef = useRef<{ key: string; deadline: number } | null>(null)
+  const submittedCardRef = useRef<string | null>(null)
+  const submitStudyAnswerRef = useRef<(result: StudyAnswerResult) => void>(
+    () => {},
+  )
   const importInputRef = useRef<HTMLInputElement>(null)
 
   const selectedDeck = data.decks.find((deck) => deck.id === selectedDeckId)
@@ -72,6 +159,10 @@ function App() {
         (card) => card.id === activeSession.cardIds[activeSession.currentIndex],
       )
     : undefined
+  const activeSessionId = activeSession?.id
+  const activeSessionMode = activeSession?.mode
+  const activeSessionIndex = activeSession?.currentIndex
+  const activeCardId = activeCard?.id
   const deckCards = selectedDeck
     ? data.flashcards.filter((card) => card.deckId === selectedDeck.id)
     : []
@@ -125,12 +216,15 @@ function App() {
     )
   })
 
-  function showNotice(message: string, kind: 'success' | 'error' = 'success') {
-    setNotice(message)
-    setNoticeKind(kind)
-  }
+  const showNotice = useCallback(
+    (message: string, kind: 'success' | 'error' = 'success') => {
+      setNotice(message)
+      setNoticeKind(kind)
+    },
+    [],
+  )
 
-  function commitData(nextData: PersistedAppState) {
+  const commitData = useCallback((nextData: PersistedAppState) => {
     setData(nextData)
     const result = saveAppState(nextData)
     setStorageError(
@@ -140,7 +234,7 @@ function App() {
           ? 'Could not access browser storage. Changes are only in memory.'
           : 'Could not save changes. Please check the application state.',
     )
-  }
+  }, [])
 
   function createDeck(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -186,13 +280,16 @@ function App() {
 
   function openNewCardForm() {
     setEditingCardId(null)
+    setCardCreationMode('single')
     setQuestion('')
     setAnswer('')
+    setClozeText('')
     setShowCardForm(true)
   }
 
   function editCard(card: Flashcard) {
     setEditingCardId(card.id)
+    setCardCreationMode('single')
     setQuestion(card.question)
     setAnswer(card.answer)
     setShowCardForm(true)
@@ -202,7 +299,12 @@ function App() {
     event.preventDefault()
     const cleanQuestion = question.trim()
     const cleanAnswer = answer.trim()
-    if (!cleanQuestion || !cleanAnswer) return
+    if (
+      (editingCardId || cardCreationMode === 'single') &&
+      (!cleanQuestion || !cleanAnswer)
+    ) {
+      return
+    }
 
     if (editingCardId) {
       if (!data.flashcards.some((card) => card.id === editingCardId)) return
@@ -216,6 +318,41 @@ function App() {
     } else {
       if (!selectedDeck) return
       const now = new Date().toISOString()
+      if (cardCreationMode === 'cloze') {
+        const parsed = parseClozeInput(clozeText)
+        if (!parsed.ok) {
+          showNotice(parsed.error, 'error')
+          return
+        }
+
+        const sourceGroupId = crypto.randomUUID()
+        const generatedCards: Flashcard[] = parsed.placeholders.map(
+          (placeholder, index) => ({
+            id: crypto.randomUUID(),
+            deckId: selectedDeck.id,
+            question: makeClozeQuestion(
+              clozeText,
+              parsed.placeholders,
+              index,
+            ),
+            answer: placeholder.value,
+            box: 1,
+            nextReviewAt: now,
+            createdAt: now,
+            sourceGroupId,
+          }),
+        )
+        commitData({
+          ...data,
+          flashcards: [...data.flashcards, ...generatedCards],
+        })
+        showNotice(`Created ${generatedCards.length} Cloze flashcards.`)
+        setShowCardForm(false)
+        setEditingCardId(null)
+        setClozeText('')
+        return
+      }
+
       const card: Flashcard = {
         id: crypto.randomUUID(),
         deckId: selectedDeck.id,
@@ -233,6 +370,7 @@ function App() {
     setEditingCardId(null)
     setQuestion('')
     setAnswer('')
+    setClozeText('')
   }
 
   function deleteCard(cardId: string) {
@@ -248,7 +386,7 @@ function App() {
     showNotice('Flashcard deleted.')
   }
 
-  function startOrResumeStudy() {
+  function startOrResumeStudy(mode: StudySessionMode = 'normal') {
     if (activeSession) {
       setSelectedDeckId(activeSession.deckId)
       showNotice('Resumed your unfinished study session.')
@@ -267,7 +405,7 @@ function App() {
         {
           id: crypto.randomUUID(),
           deckId: selectedDeck.id,
-          mode: 'normal',
+          mode,
           cardIds: dueCards.map((card) => card.id),
           currentIndex: 0,
           answers: [],
@@ -280,42 +418,99 @@ function App() {
     setNotice('')
   }
 
-  function submitStudyAnswer(result: Extract<StudyAnswerResult, 'correct' | 'incorrect'>) {
-    if (!activeSession || !activeCard) return
-    const now = new Date()
-    const nextIndex = activeSession.currentIndex + 1
-    const updatedSession = {
-      ...activeSession,
-      currentIndex: nextIndex,
-      answers: [
-        ...activeSession.answers,
-        {
-          cardId: activeCard.id,
-          result,
-          answeredAt: now.toISOString(),
-        },
-      ],
-      status:
-        nextIndex >= activeSession.cardIds.length
-          ? ('finished' as const)
-          : ('in-progress' as const),
+  const submitStudyAnswer = useCallback(
+    (result: StudyAnswerResult) => {
+      if (!activeSession || !activeCard) return
+      const submissionKey = `${activeSession.id}:${activeSession.currentIndex}:${activeCard.id}`
+      if (submittedCardRef.current === submissionKey) return
+      submittedCardRef.current = submissionKey
+
+      const now = new Date()
+      const nextIndex = activeSession.currentIndex + 1
+      const updatedSession = {
+        ...activeSession,
+        currentIndex: nextIndex,
+        answers: [
+          ...activeSession.answers,
+          {
+            cardId: activeCard.id,
+            result,
+            answeredAt: now.toISOString(),
+          },
+        ],
+        status:
+          nextIndex >= activeSession.cardIds.length
+            ? ('finished' as const)
+            : ('in-progress' as const),
+      }
+      commitData({
+        ...data,
+        flashcards: data.flashcards.map((card) =>
+          card.id === activeCard.id
+            ? reviewFlashcard(card, result, data.settings, now)
+            : card,
+        ),
+        studySessions: data.studySessions.map((session) =>
+          session.id === activeSession.id ? updatedSession : session,
+        ),
+      })
+      setAnswerRevealed(false)
+      if (updatedSession.status === 'finished') {
+        showNotice('Study session complete. Great work!')
+      }
+    },
+    [activeCard, activeSession, data],
+  )
+
+  useEffect(() => {
+    submitStudyAnswerRef.current = submitStudyAnswer
+  }, [submitStudyAnswer])
+
+  useEffect(() => {
+    if (
+      !activeSessionId ||
+      activeSessionMode !== 'timed' ||
+      activeSessionIndex === undefined ||
+      !activeCardId
+    ) {
+      timerDeadlineRef.current = null
+      setRemainingSeconds(null)
+      return
     }
-    commitData({
-      ...data,
-      flashcards: data.flashcards.map((card) =>
-        card.id === activeCard.id
-          ? reviewFlashcard(card, result, data.settings, now)
-          : card,
-      ),
-      studySessions: data.studySessions.map((session) =>
-        session.id === activeSession.id ? updatedSession : session,
-      ),
-    })
-    setAnswerRevealed(false)
-    if (updatedSession.status === 'finished') {
-      showNotice('Study session complete. Great work!')
+
+    const key = `${activeSessionId}:${activeSessionIndex}:${activeCardId}`
+    const timer = {
+      key,
+      deadline: Date.now() + TIMED_CARD_SECONDS * 1000,
     }
-  }
+    timerDeadlineRef.current = timer
+    setRemainingSeconds(TIMED_CARD_SECONDS)
+
+    function updateTimer() {
+      if (timerDeadlineRef.current?.key !== key) return
+      const seconds = Math.max(
+        0,
+        Math.ceil((timer.deadline - Date.now()) / 1000),
+      )
+      setRemainingSeconds(seconds)
+      if (seconds === 0) submitStudyAnswerRef.current('timedOut')
+    }
+
+    const intervalId = window.setInterval(updateTimer, 200)
+    document.addEventListener('visibilitychange', updateTimer)
+    return () => {
+      window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', updateTimer)
+      if (timerDeadlineRef.current?.key === key) {
+        timerDeadlineRef.current = null
+      }
+    }
+  }, [
+    activeCardId,
+    activeSessionId,
+    activeSessionIndex,
+    activeSessionMode,
+  ])
 
   function exportAppData() {
     try {
@@ -417,26 +612,62 @@ function App() {
       {!editingCardId && selectedDeck && (
         <p className="muted-copy">Adding this card to {selectedDeck.name}.</p>
       )}
-      <label>
-        Question
-        <textarea
-          value={question}
-          onChange={(event) => setQuestion(event.target.value)}
-          placeholder="What do you want to remember?"
-          rows={3}
-          required
-        />
-      </label>
-      <label>
-        Answer
-        <textarea
-          value={answer}
-          onChange={(event) => setAnswer(event.target.value)}
-          placeholder="Write the answer"
-          rows={3}
-          required
-        />
-      </label>
+      {!editingCardId && (
+        <div className="creation-mode-switch" role="group" aria-label="Flashcard type">
+          <button
+            type="button"
+            className={cardCreationMode === 'single' ? 'active' : ''}
+            aria-pressed={cardCreationMode === 'single'}
+            onClick={() => setCardCreationMode('single')}
+          >
+            Single card
+          </button>
+          <button
+            type="button"
+            className={cardCreationMode === 'cloze' ? 'active' : ''}
+            aria-pressed={cardCreationMode === 'cloze'}
+            onClick={() => setCardCreationMode('cloze')}
+          >
+            Cloze text
+          </button>
+        </div>
+      )}
+      {!editingCardId && cardCreationMode === 'cloze' ? (
+        <label>
+          Text with hidden parts
+          <textarea
+            value={clozeText}
+            onChange={(event) => setClozeText(event.target.value)}
+            placeholder="The capital of [[France]] is [[Paris]]."
+            rows={5}
+            required
+          />
+          <small>Each [[placeholder]] creates its own flashcard.</small>
+        </label>
+      ) : (
+        <>
+          <label>
+            Question
+            <textarea
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              placeholder="What do you want to remember?"
+              rows={3}
+              required
+            />
+          </label>
+          <label>
+            Answer
+            <textarea
+              value={answer}
+              onChange={(event) => setAnswer(event.target.value)}
+              placeholder="Write the answer"
+              rows={3}
+              required
+            />
+          </label>
+        </>
+      )}
       <div className="form-actions">
         <button className="secondary-button" type="button" onClick={() => setShowCardForm(false)}>
           Cancel
@@ -582,15 +813,35 @@ function App() {
                 ? 'You have an unfinished session.'
                 : `${dueCards.length} ${dueCards.length === 1 ? 'card' : 'cards'} due in this deck.`}
             </p>
-            <button
-              className="primary-button full-button"
-              type="button"
-              disabled={!selectedDeck}
-              onClick={startOrResumeStudy}
-            >
-              {activeSession ? 'Continue session' : 'Study due cards'}
-              <span aria-hidden="true">→</span>
-            </button>
+            {activeSession ? (
+              <button
+                className="primary-button full-button"
+                type="button"
+                onClick={() => startOrResumeStudy()}
+              >
+                Continue {activeSession.mode === 'timed' ? 'timed' : 'normal'} session
+                <span aria-hidden="true">→</span>
+              </button>
+            ) : (
+              <div className="study-mode-buttons">
+                <button
+                  className="primary-button full-button"
+                  type="button"
+                  disabled={!selectedDeck || dueCards.length === 0}
+                  onClick={() => startOrResumeStudy('normal')}
+                >
+                  Normal study <span aria-hidden="true">→</span>
+                </button>
+                <button
+                  className="secondary-button full-button"
+                  type="button"
+                  disabled={!selectedDeck || dueCards.length === 0}
+                  onClick={() => startOrResumeStudy('timed')}
+                >
+                  15-second timed study
+                </button>
+              </div>
+            )}
             <div className="settings-divider" />
             <label className="toggle-row">
               <span>
@@ -644,10 +895,23 @@ function App() {
                   <p className="eyebrow">STUDY SESSION</p>
                   <h2>{data.decks.find((deck) => deck.id === activeSession.deckId)?.name}</h2>
                 </div>
-                <span className="progress-label">
-                  {Math.min(activeSession.currentIndex + 1, activeSession.cardIds.length)}
-                  <span> / {activeSession.cardIds.length}</span>
-                </span>
+                <div className="study-status">
+                  {activeSession.mode === 'timed' && (
+                    <span
+                      className={`timer-display ${
+                        (remainingSeconds ?? TIMED_CARD_SECONDS) <= 5 ? 'warning' : ''
+                      }`}
+                      role="timer"
+                      aria-label={`${remainingSeconds ?? TIMED_CARD_SECONDS} seconds remaining`}
+                    >
+                      {remainingSeconds ?? TIMED_CARD_SECONDS}s
+                    </span>
+                  )}
+                  <span className="progress-label">
+                    {Math.min(activeSession.currentIndex + 1, activeSession.cardIds.length)}
+                    <span> / {activeSession.cardIds.length}</span>
+                  </span>
+                </div>
               </div>
               {activeCard ? (
                 <>

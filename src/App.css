@@ -394,6 +394,16 @@ textarea:focus {
   width: 100%;
 }
 
+.study-mode-buttons {
+  display: grid;
+  gap: 8px;
+}
+
+.study-mode-buttons .secondary-button {
+  min-height: 36px;
+  font-size: 11px;
+}
+
 .settings-divider {
   height: 1px;
   margin: 18px 0 14px;
@@ -511,6 +521,31 @@ textarea:focus {
   align-items: flex-start;
 }
 
+.study-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.timer-display {
+  min-width: 48px;
+  padding: 6px 9px;
+  border: 1px solid rgba(67, 167, 127, 0.25);
+  border-radius: 8px;
+  color: #167856;
+  background: rgba(67, 167, 127, 0.08);
+  font-size: 13px;
+  font-weight: 800;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.timer-display.warning {
+  border-color: #e5b3aa;
+  color: #a4483e;
+  background: #fff0ed;
+}
+
 .progress-label {
   color: var(--text-h);
   font-size: 14px;
@@ -617,6 +652,40 @@ textarea:focus {
   color: var(--text-h);
   font-size: 11px;
   font-weight: 700;
+}
+
+.card-form label small {
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.creation-mode-switch {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.creation-mode-switch button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.creation-mode-switch button.active {
+  color: var(--text-h);
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(27, 24, 35, 0.1);
 }
 
 .card-form textarea {
