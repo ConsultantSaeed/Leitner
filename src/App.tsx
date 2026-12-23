@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   getDueCards,
   reviewFlashcard,
@@ -9,11 +9,21 @@ import type {
 } from './models'
 import {
   createDefaultAppState,
+  APP_STATE_SCHEMA_VERSION,
   loadAppState,
   saveAppState,
   type PersistedAppState,
 } from './persistence/storage'
 import './App.css'
+
+type AppView = 'deck' | 'all'
+type CardFilter = 'all' | 'due' | 'not-due'
+
+const CARD_FILTER_OPTIONS: { value: CardFilter; label: string }[] = [
+  { value: 'all', label: 'All cards' },
+  { value: 'due', label: 'Due' },
+  { value: 'not-due', label: 'Not due' },
+]
 
 function App() {
   const [initialLoad] = useState(() => loadAppState())
@@ -41,12 +51,17 @@ function App() {
     )
   })
   const [notice, setNotice] = useState('')
+  const [noticeKind, setNoticeKind] = useState<'success' | 'error'>('success')
+  const [view, setView] = useState<AppView>('deck')
+  const [searchText, setSearchText] = useState('')
+  const [cardFilter, setCardFilter] = useState<CardFilter>('all')
   const [newDeckName, setNewDeckName] = useState('')
   const [showCardForm, setShowCardForm] = useState(false)
   const [editingCardId, setEditingCardId] = useState<string | null>(null)
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState('')
   const [answerRevealed, setAnswerRevealed] = useState(false)
+  const importInputRef = useRef<HTMLInputElement>(null)
 
   const selectedDeck = data.decks.find((deck) => deck.id === selectedDeckId)
   const activeSession = data.studySessions.find(
@@ -61,6 +76,59 @@ function App() {
     ? data.flashcards.filter((card) => card.deckId === selectedDeck.id)
     : []
   const dueCards = getDueCards(deckCards, new Date())
+  const dueCardIds = new Set(
+    getDueCards(data.flashcards, new Date()).map((card) => card.id),
+  )
+  const normalizedSearch = searchText.trim().toLowerCase()
+  const visibleCards = (view === 'all' ? data.flashcards : deckCards).filter(
+    (card) => {
+      const matchesSearch =
+        view !== 'all' ||
+        normalizedSearch.length === 0 ||
+        card.question.toLowerCase().includes(normalizedSearch) ||
+        card.answer.toLowerCase().includes(normalizedSearch)
+      const isDue = dueCardIds.has(card.id)
+      const matchesFilter =
+        view !== 'all' ||
+        cardFilter === 'all' ||
+        (cardFilter === 'due' && isDue) ||
+        (cardFilter === 'not-due' && !isDue)
+
+      return matchesSearch && matchesFilter
+    },
+  )
+  const flashcardItems = visibleCards.map((card) => {
+    const isDue = dueCardIds.has(card.id)
+    const ownerDeck = data.decks.find((deck) => deck.id === card.deckId)
+    return (
+      <article className="panel flashcard-item" key={card.id}>
+        <div className="flashcard-content">
+          {view === 'all' && ownerDeck && (
+            <p className="flashcard-deck-name">{ownerDeck.name}</p>
+          )}
+          <div className="flashcard-meta">
+            <span className="box-pill">BOX {card.box}</span>
+            <span className={isDue ? 'review-status due-status' : 'review-status'}>
+              {isDue
+                ? 'Due now'
+                : `Next review ${new Date(card.nextReviewAt).toLocaleDateString()}`}
+            </span>
+          </div>
+          <h3>{card.question}</h3>
+          <p>{card.answer}</p>
+        </div>
+        <div className="flashcard-actions">
+          <button type="button" onClick={() => editCard(card)}>Edit</button>
+          <button type="button" onClick={() => deleteCard(card.id)}>Delete</button>
+        </div>
+      </article>
+    )
+  })
+
+  function showNotice(message: string, kind: 'success' | 'error' = 'success') {
+    setNotice(message)
+    setNoticeKind(kind)
+  }
 
   function commitData(nextData: PersistedAppState) {
     setData(nextData)
@@ -79,7 +147,7 @@ function App() {
     const name = newDeckName.trim()
     if (!name) return
     if (data.decks.some((deck) => deck.name.toLowerCase() === name.toLowerCase())) {
-      setNotice('A deck with that name already exists.')
+      showNotice('A deck with that name already exists.', 'error')
       return
     }
 
@@ -91,7 +159,7 @@ function App() {
     commitData({ ...data, decks: [...data.decks, deck] })
     setSelectedDeckId(deck.id)
     setNewDeckName('')
-    setNotice(`Created “${name}”.`)
+    showNotice(`Created “${name}”.`)
   }
 
   function deleteDeck(deckId: string) {
@@ -113,7 +181,7 @@ function App() {
       studySessions: nextSessions,
     })
     if (selectedDeckId === deckId) setSelectedDeckId(nextDecks[0]?.id ?? '')
-    setNotice(`Deleted “${deck.name}”.`)
+    showNotice(`Deleted “${deck.name}”.`)
   }
 
   function openNewCardForm() {
@@ -132,20 +200,21 @@ function App() {
 
   function saveCard(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!selectedDeck) return
     const cleanQuestion = question.trim()
     const cleanAnswer = answer.trim()
     if (!cleanQuestion || !cleanAnswer) return
 
     if (editingCardId) {
+      if (!data.flashcards.some((card) => card.id === editingCardId)) return
       const nextCards = data.flashcards.map((card) =>
         card.id === editingCardId
           ? { ...card, question: cleanQuestion, answer: cleanAnswer }
           : card,
       )
       commitData({ ...data, flashcards: nextCards })
-      setNotice('Flashcard updated.')
+      showNotice('Flashcard updated.')
     } else {
+      if (!selectedDeck) return
       const now = new Date().toISOString()
       const card: Flashcard = {
         id: crypto.randomUUID(),
@@ -157,7 +226,7 @@ function App() {
         createdAt: now,
       }
       commitData({ ...data, flashcards: [...data.flashcards, card] })
-      setNotice('Flashcard created and ready to study.')
+      showNotice('Flashcard created and ready to study.')
     }
 
     setShowCardForm(false)
@@ -176,17 +245,17 @@ function App() {
         (session) => !session.cardIds.includes(cardId),
       ),
     })
-    setNotice('Flashcard deleted.')
+    showNotice('Flashcard deleted.')
   }
 
   function startOrResumeStudy() {
     if (activeSession) {
       setSelectedDeckId(activeSession.deckId)
-      setNotice('Resumed your unfinished study session.')
+      showNotice('Resumed your unfinished study session.')
       return
     }
     if (!selectedDeck || dueCards.length === 0) {
-      setNotice('No cards are due for this deck right now.')
+      showNotice('No cards are due for this deck right now.')
       return
     }
 
@@ -244,8 +313,83 @@ function App() {
     })
     setAnswerRevealed(false)
     if (updatedSession.status === 'finished') {
-      setNotice('Study session complete. Great work!')
+      showNotice('Study session complete. Great work!')
     }
+  }
+
+  function exportAppData() {
+    try {
+      const contents = JSON.stringify(
+        { schemaVersion: APP_STATE_SCHEMA_VERSION, data },
+        null,
+        2,
+      )
+      const url = URL.createObjectURL(
+        new Blob([contents], { type: 'application/json' }),
+      )
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `leitner-backup-${new Date().toISOString().slice(0, 10)}.json`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      showNotice('Application data exported.')
+    } catch {
+      showNotice('Could not export application data.', 'error')
+    }
+  }
+
+  async function importAppData(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file) return
+
+    let contents: string
+    try {
+      contents = await file.text()
+    } catch {
+      showNotice('Could not read the selected file.', 'error')
+      return
+    }
+
+    const validation = loadAppState({
+      getItem: () => contents,
+      setItem: () => {},
+    })
+    if (!validation.ok || validation.source !== 'storage') {
+      const reason = validation.ok ? validation.reason : undefined
+      const detail =
+        reason === 'unsupported-version'
+          ? 'The file uses an unsupported schema version.'
+          : reason === 'invalid-json'
+            ? 'The file is not valid JSON.'
+            : 'The file does not contain valid Leitner data.'
+      showNotice(`Import rejected. ${detail}`, 'error')
+      return
+    }
+
+    const saved = saveAppState(validation.state)
+    if (!saved.ok) {
+      showNotice(
+        saved.error === 'storage-unavailable'
+          ? 'Import validated, but browser storage is unavailable. Current data was not changed.'
+          : 'Import could not be saved. Current data was not changed.',
+        'error',
+      )
+      return
+    }
+
+    setData(validation.state)
+    const resumedDeckId =
+      validation.state.studySessions.find(
+        (session) => session.status === 'in-progress',
+      )?.deckId ??
+      validation.state.decks[0]?.id ??
+      ''
+    setSelectedDeckId(resumedDeckId)
+    setAnswerRevealed(false)
+    setShowCardForm(false)
+    setStorageError(null)
+    showNotice('Application data imported successfully.')
   }
 
   function updateSettings(
@@ -257,14 +401,107 @@ function App() {
     })
   }
 
+  const cardForm = (
+    <form className="panel card-form" onSubmit={saveCard}>
+      <div className="form-heading">
+        <h2>{editingCardId ? 'Edit flashcard' : 'New flashcard'}</h2>
+        <button
+          className="remove-button"
+          type="button"
+          onClick={() => setShowCardForm(false)}
+          aria-label="Close form"
+        >
+          ×
+        </button>
+      </div>
+      {!editingCardId && selectedDeck && (
+        <p className="muted-copy">Adding this card to {selectedDeck.name}.</p>
+      )}
+      <label>
+        Question
+        <textarea
+          value={question}
+          onChange={(event) => setQuestion(event.target.value)}
+          placeholder="What do you want to remember?"
+          rows={3}
+          required
+        />
+      </label>
+      <label>
+        Answer
+        <textarea
+          value={answer}
+          onChange={(event) => setAnswer(event.target.value)}
+          placeholder="Write the answer"
+          rows={3}
+          required
+        />
+      </label>
+      <div className="form-actions">
+        <button className="secondary-button" type="button" onClick={() => setShowCardForm(false)}>
+          Cancel
+        </button>
+        <button className="primary-button" type="submit">
+          {editingCardId ? 'Save changes' : 'Create flashcard'}
+        </button>
+      </div>
+    </form>
+  )
+
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a className="brand" href="#" aria-label="Leitner home">
+        <a
+          className="brand"
+          href="#"
+          aria-label="Leitner home"
+          onClick={(event) => {
+            event.preventDefault()
+            setView('deck')
+          }}
+        >
           <span className="brand-mark">L</span>
           <span>Leitner</span>
         </a>
         <p>Small steps. Strong memory.</p>
+        <nav className="topbar-nav" aria-label="Application views">
+          <button
+            type="button"
+            className={view === 'deck' ? 'active' : ''}
+            aria-pressed={view === 'deck'}
+            onClick={() => setView('deck')}
+          >
+            Decks
+          </button>
+          <button
+            type="button"
+            className={view === 'all' ? 'active' : ''}
+            aria-pressed={view === 'all'}
+            onClick={() => setView('all')}
+          >
+            All flashcards
+          </button>
+        </nav>
+        <div className="topbar-actions">
+          <button type="button" className="header-button" onClick={exportAppData}>
+            Export
+          </button>
+          <button
+            type="button"
+            className="header-button"
+            onClick={() => importInputRef.current?.click()}
+          >
+            Import
+          </button>
+          <input
+            ref={importInputRef}
+            className="sr-only"
+            type="file"
+            accept=".json,application/json"
+            onChange={importAppData}
+            aria-label="Import Leitner JSON backup"
+          />
+        </div>
         <span className={`saved-indicator ${storageError ? 'unsaved' : ''}`}>
           <span className="saved-dot" />
           {storageError ? 'Save needs attention' : 'Saved on this device'}
@@ -394,7 +631,7 @@ function App() {
             <div className="message-banner warning" role="status">{storageError}</div>
           )}
           {notice && (
-            <div className="message-banner" role="status">
+            <div className={`message-banner ${noticeKind === 'error' ? 'error' : ''}`} role="status">
               {notice}
               <button type="button" onClick={() => setNotice('')} aria-label="Dismiss message">×</button>
             </div>
@@ -462,7 +699,69 @@ function App() {
             </section>
           )}
 
-          {selectedDeck ? (
+          {view === 'all' ? (
+            <>
+              <div className="content-heading">
+                <div>
+                  <p className="eyebrow">YOUR LIBRARY</p>
+                  <h1>All Flashcards</h1>
+                  <p className="muted-copy">
+                    {data.flashcards.length} total · {dueCardIds.size} due for review
+                  </p>
+                </div>
+                <button
+                  className="primary-button"
+                  type="button"
+                  disabled={!selectedDeck}
+                  onClick={openNewCardForm}
+                  title={selectedDeck ? `Add to ${selectedDeck.name}` : 'Create a deck first'}
+                >
+                  <span aria-hidden="true">+</span> Add card
+                </button>
+              </div>
+
+              <section className="panel all-cards-toolbar" aria-label="Search and filter flashcards">
+                <label className="search-field">
+                  <span aria-hidden="true">⌕</span>
+                  <input
+                    type="search"
+                    value={searchText}
+                    onChange={(event) => setSearchText(event.target.value)}
+                    placeholder="Search questions and answers"
+                    aria-label="Search questions and answers"
+                  />
+                </label>
+                <div className="filter-group" role="group" aria-label="Filter by review status">
+                  {CARD_FILTER_OPTIONS.map(({ value, label }) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className={cardFilter === value ? 'active' : ''}
+                      aria-pressed={cardFilter === value}
+                      onClick={() => setCardFilter(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              {showCardForm && cardForm}
+              {visibleCards.length === 0 ? (
+                <div className="panel empty-state">
+                  <div className="empty-illustration">⌕</div>
+                  <h2>{data.flashcards.length === 0 ? 'No flashcards yet' : 'No matching flashcards'}</h2>
+                  <p>
+                    {data.flashcards.length === 0
+                      ? 'Create a deck and add a flashcard to see it here.'
+                      : 'Try a different search or review-status filter.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="flashcard-list">{flashcardItems}</div>
+              )}
+            </>
+          ) : selectedDeck ? (
             <>
               <div className="content-heading">
                 <div>
@@ -478,49 +777,7 @@ function App() {
                 </button>
               </div>
 
-              {showCardForm && (
-                <form className="panel card-form" onSubmit={saveCard}>
-                  <div className="form-heading">
-                    <h2>{editingCardId ? 'Edit flashcard' : 'New flashcard'}</h2>
-                    <button
-                      className="remove-button"
-                      type="button"
-                      onClick={() => setShowCardForm(false)}
-                      aria-label="Close form"
-                    >
-                      ×
-                    </button>
-                  </div>
-                  <label>
-                    Question
-                    <textarea
-                      value={question}
-                      onChange={(event) => setQuestion(event.target.value)}
-                      placeholder="What do you want to remember?"
-                      rows={3}
-                      required
-                    />
-                  </label>
-                  <label>
-                    Answer
-                    <textarea
-                      value={answer}
-                      onChange={(event) => setAnswer(event.target.value)}
-                      placeholder="Write the answer"
-                      rows={3}
-                      required
-                    />
-                  </label>
-                  <div className="form-actions">
-                    <button className="secondary-button" type="button" onClick={() => setShowCardForm(false)}>
-                      Cancel
-                    </button>
-                    <button className="primary-button" type="submit">
-                      {editingCardId ? 'Save changes' : 'Create flashcard'}
-                    </button>
-                  </div>
-                </form>
-              )}
+              {showCardForm && cardForm}
 
               {deckCards.length === 0 ? (
                 <div className="panel empty-state">
@@ -532,29 +789,7 @@ function App() {
                   </button>
                 </div>
               ) : (
-                <div className="flashcard-list">
-                  {deckCards.map((card) => {
-                    const isDue = getDueCards([card], new Date()).length > 0
-                    return (
-                      <article className="panel flashcard-item" key={card.id}>
-                        <div className="flashcard-content">
-                          <div className="flashcard-meta">
-                            <span className="box-pill">BOX {card.box}</span>
-                            <span className={isDue ? 'review-status due-status' : 'review-status'}>
-                              {isDue ? 'Due now' : `Next review ${new Date(card.nextReviewAt).toLocaleDateString()}`}
-                            </span>
-                          </div>
-                          <h3>{card.question}</h3>
-                          <p>{card.answer}</p>
-                        </div>
-                        <div className="flashcard-actions">
-                          <button type="button" onClick={() => editCard(card)}>Edit</button>
-                          <button type="button" onClick={() => deleteCard(card.id)}>Delete</button>
-                        </div>
-                      </article>
-                    )
-                  })}
-                </div>
+                <div className="flashcard-list">{flashcardItems}</div>
               )}
             </>
           ) : (
