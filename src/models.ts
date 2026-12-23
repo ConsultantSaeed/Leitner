@@ -18,6 +18,20 @@ export interface Flashcard {
   nextReviewAt: ISO8601DateString
   createdAt: ISO8601DateString
   sourceGroupId?: EntityId
+  archived?: boolean
+}
+
+export interface ClozePlaceholderOccurrence {
+  id: EntityId
+  value: string
+  cardId: EntityId
+}
+
+export interface ClozeSource {
+  sourceGroupId: EntityId
+  deckId: EntityId
+  text: string
+  placeholders: ClozePlaceholderOccurrence[]
 }
 
 export type StudySessionMode = 'normal' | 'timed'
@@ -28,6 +42,7 @@ export interface StudyAnswer {
   cardId: EntityId
   result: StudyAnswerResult
   answeredAt: ISO8601DateString
+  boxChanged?: boolean
 }
 
 export interface StudySession {
@@ -39,6 +54,7 @@ export interface StudySession {
   answers: StudyAnswer[]
   status: StudySessionStatus
   startedAt: ISO8601DateString
+  completedAt?: ISO8601DateString
 }
 
 export interface Settings {

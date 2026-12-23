@@ -11,8 +11,11 @@ import {
   reviewFlashcard,
 } from './domain/leitner'
 import type {
+  ClozePlaceholderOccurrence,
+  ClozeSource,
   Flashcard,
   StudyAnswerResult,
+  StudySession,
   StudySessionMode,
 } from './models'
 import {
@@ -46,7 +49,10 @@ const CARD_FILTER_OPTIONS: { value: CardFilter; label: string }[] = [
   { value: 'not-due', label: 'Not due' },
 ]
 
-function parseClozeInput(input: string): ClozeParseResult {
+function parseClozeInput(
+  input: string,
+  requirePlaceholder = true,
+): ClozeParseResult {
   const placeholders: ClozePlaceholder[] = []
   let cursor = 0
 
@@ -76,7 +82,7 @@ function parseClozeInput(input: string): ClozeParseResult {
     cursor = endMarker + 2
   }
 
-  if (placeholders.length === 0) {
+  if (requirePlaceholder && placeholders.length === 0) {
     return {
       ok: false,
       error: 'Add at least one placeholder in [[double brackets]].',
@@ -101,6 +107,66 @@ function makeClozeQuestion(
   })
 
   return question + input.slice(cursor)
+}
+
+function getSessionDurationMs(session: StudySession): number | null {
+  const endTime =
+    session.completedAt ?? session.answers[session.answers.length - 1]?.answeredAt
+  if (!endTime) return null
+  return Math.max(0, Date.parse(endTime) - Date.parse(session.startedAt))
+}
+
+function getLatestFinishedSessionId(sessions: StudySession[]): string | null {
+  let latestId: string | null = null
+  let latestTimestamp = -Infinity
+
+  for (const session of sessions) {
+    if (session.status !== 'finished') continue
+    const timestamp = Date.parse(
+      session.completedAt ??
+        session.answers[session.answers.length - 1]?.answeredAt ??
+        session.startedAt,
+    )
+    if (timestamp > latestTimestamp) {
+      latestId = session.id
+      latestTimestamp = timestamp
+    }
+  }
+
+  return latestId
+}
+
+function getSessionStatistics(session: StudySession) {
+  const correct = session.answers.filter(
+    (answer) => answer.result === 'correct',
+  ).length
+  const incorrect = session.answers.length - correct
+  const boxChangesKnown = session.answers.every(
+    (answer) => typeof answer.boxChanged === 'boolean',
+  )
+
+  return {
+    correct,
+    incorrect,
+    timedOut: session.answers.filter((answer) => answer.result === 'timedOut')
+      .length,
+    successPercentage:
+      session.answers.length === 0
+        ? 0
+        : Math.round((correct / session.answers.length) * 100),
+    boxChanges: boxChangesKnown
+      ? session.answers.filter((answer) => answer.boxChanged).length
+      : null,
+    durationMs: getSessionDurationMs(session),
+  }
+}
+
+function formatDuration(durationMs: number | null): string {
+  if (durationMs === null) return 'Not recorded'
+  const totalSeconds = Math.floor(durationMs / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}m ${seconds}s`
 }
 
 function App() {
@@ -136,6 +202,14 @@ function App() {
   const [newDeckName, setNewDeckName] = useState('')
   const [showCardForm, setShowCardForm] = useState(false)
   const [editingCardId, setEditingCardId] = useState<string | null>(null)
+  const [editingClozeSourceId, setEditingClozeSourceId] = useState<string | null>(
+    null,
+  )
+  const [resultSessionId, setResultSessionId] = useState(() =>
+    initialLoad.ok
+      ? getLatestFinishedSessionId(initialLoad.state.studySessions)
+      : null,
+  )
   const [cardCreationMode, setCardCreationMode] =
     useState<CardCreationMode>('single')
   const [question, setQuestion] = useState('')
@@ -164,14 +238,17 @@ function App() {
   const activeSessionIndex = activeSession?.currentIndex
   const activeCardId = activeCard?.id
   const deckCards = selectedDeck
-    ? data.flashcards.filter((card) => card.deckId === selectedDeck.id)
+    ? data.flashcards.filter(
+        (card) => card.deckId === selectedDeck.id && !card.archived,
+      )
     : []
   const dueCards = getDueCards(deckCards, new Date())
+  const activeCards = data.flashcards.filter((card) => !card.archived)
   const dueCardIds = new Set(
-    getDueCards(data.flashcards, new Date()).map((card) => card.id),
+    getDueCards(activeCards, new Date()).map((card) => card.id),
   )
   const normalizedSearch = searchText.trim().toLowerCase()
-  const visibleCards = (view === 'all' ? data.flashcards : deckCards).filter(
+  const visibleCards = (view === 'all' ? activeCards : deckCards).filter(
     (card) => {
       const matchesSearch =
         view !== 'all' ||
@@ -188,9 +265,23 @@ function App() {
       return matchesSearch && matchesFilter
     },
   )
+  const resultSession = resultSessionId
+    ? data.studySessions.find(
+        (session) =>
+          session.id === resultSessionId && session.status === 'finished',
+      )
+    : undefined
+  const resultStatistics = resultSession
+    ? getSessionStatistics(resultSession)
+    : undefined
   const flashcardItems = visibleCards.map((card) => {
     const isDue = dueCardIds.has(card.id)
     const ownerDeck = data.decks.find((deck) => deck.id === card.deckId)
+    const clozeSource = card.sourceGroupId
+      ? data.clozeSources.find(
+          (source) => source.sourceGroupId === card.sourceGroupId,
+        )
+      : undefined
     return (
       <article className="panel flashcard-item" key={card.id}>
         <div className="flashcard-content">
@@ -209,6 +300,11 @@ function App() {
           <p>{card.answer}</p>
         </div>
         <div className="flashcard-actions">
+          {clozeSource && (
+            <button type="button" onClick={() => editClozeSource(clozeSource)}>
+              Edit source
+            </button>
+          )}
           <button type="button" onClick={() => editCard(card)}>Edit</button>
           <button type="button" onClick={() => deleteCard(card.id)}>Delete</button>
         </div>
@@ -273,6 +369,9 @@ function App() {
       decks: nextDecks,
       flashcards: nextCards,
       studySessions: nextSessions,
+      clozeSources: data.clozeSources.filter(
+        (source) => source.deckId !== deckId,
+      ),
     })
     if (selectedDeckId === deckId) setSelectedDeckId(nextDecks[0]?.id ?? '')
     showNotice(`Deleted “${deck.name}”.`)
@@ -280,6 +379,7 @@ function App() {
 
   function openNewCardForm() {
     setEditingCardId(null)
+    setEditingClozeSourceId(null)
     setCardCreationMode('single')
     setQuestion('')
     setAnswer('')
@@ -289,9 +389,18 @@ function App() {
 
   function editCard(card: Flashcard) {
     setEditingCardId(card.id)
+    setEditingClozeSourceId(null)
     setCardCreationMode('single')
     setQuestion(card.question)
     setAnswer(card.answer)
+    setShowCardForm(true)
+  }
+
+  function editClozeSource(source: ClozeSource) {
+    setEditingCardId(null)
+    setEditingClozeSourceId(source.sourceGroupId)
+    setCardCreationMode('cloze')
+    setClozeText(source.text)
     setShowCardForm(true)
   }
 
@@ -306,15 +415,165 @@ function App() {
       return
     }
 
-    if (editingCardId) {
-      if (!data.flashcards.some((card) => card.id === editingCardId)) return
+    if (editingClozeSourceId) {
+      const source = data.clozeSources.find(
+        (item) => item.sourceGroupId === editingClozeSourceId,
+      )
+      const parsed = parseClozeInput(clozeText, false)
+      if (!source) {
+        showNotice('This Cloze source could not be found.', 'error')
+        return
+      }
+      if (!parsed.ok) {
+        showNotice(parsed.error, 'error')
+        return
+      }
+
+      const existingByValue = new Map<string, ClozePlaceholderOccurrence[]>()
+      source.placeholders.forEach((placeholder) => {
+        const queue = existingByValue.get(placeholder.value) ?? []
+        queue.push(placeholder)
+        existingByValue.set(placeholder.value, queue)
+      })
+
+      const updatedCards = new Map<string, Flashcard>()
+      const newCards: Flashcard[] = []
+      const nextOccurrences: ClozePlaceholderOccurrence[] = []
+      const now = new Date().toISOString()
+
+      for (const [index, placeholder] of parsed.placeholders.entries()) {
+        const existingOccurrence = existingByValue
+          .get(placeholder.value)
+          ?.shift()
+        if (existingOccurrence) {
+          const existingCard = data.flashcards.find(
+            (card) => card.id === existingOccurrence.cardId,
+          )
+          if (!existingCard) {
+            showNotice('A flashcard in this Cloze source is missing.', 'error')
+            return
+          }
+          nextOccurrences.push(existingOccurrence)
+          updatedCards.set(existingCard.id, {
+            ...existingCard,
+            question: makeClozeQuestion(
+              clozeText,
+              parsed.placeholders,
+              index,
+            ),
+            answer: placeholder.value,
+          })
+        } else {
+          const cardId = crypto.randomUUID()
+          nextOccurrences.push({
+            id: crypto.randomUUID(),
+            value: placeholder.value,
+            cardId,
+          })
+          newCards.push({
+            id: cardId,
+            deckId: source.deckId,
+            question: makeClozeQuestion(
+              clozeText,
+              parsed.placeholders,
+              index,
+            ),
+            answer: placeholder.value,
+            box: 1,
+            nextReviewAt: now,
+            createdAt: now,
+            sourceGroupId: source.sourceGroupId,
+          })
+        }
+      }
+
+      const retainedCardIds = new Set(
+        nextOccurrences.map((placeholder) => placeholder.cardId),
+      )
+      const removedCardIds = new Set(
+        source.placeholders
+          .filter((placeholder) => !retainedCardIds.has(placeholder.cardId))
+          .map((placeholder) => placeholder.cardId),
+      )
+      const sessionReferencedCardIds = new Set(
+        data.studySessions.flatMap((session) => [
+          ...session.cardIds,
+          ...session.answers.map((answer) => answer.cardId),
+        ]),
+      )
+      const nextCards = data.flashcards.flatMap((card) => {
+        const updatedCard = updatedCards.get(card.id)
+        if (updatedCard) return [updatedCard]
+        if (!removedCardIds.has(card.id)) return [card]
+        if (sessionReferencedCardIds.has(card.id)) {
+          return [{ ...card, sourceGroupId: undefined, archived: true }]
+        }
+        return []
+      })
+      const nextSources =
+        nextOccurrences.length === 0
+          ? data.clozeSources.filter(
+              (item) => item.sourceGroupId !== source.sourceGroupId,
+            )
+          : data.clozeSources.map((item) =>
+              item.sourceGroupId === source.sourceGroupId
+                ? { ...source, text: clozeText, placeholders: nextOccurrences }
+                : item,
+            )
+
+      commitData({
+        ...data,
+        flashcards: [...nextCards, ...newCards],
+        clozeSources: nextSources,
+      })
+      setShowCardForm(false)
+      setEditingClozeSourceId(null)
+      setClozeText('')
+      showNotice(
+        nextOccurrences.length === 0
+          ? 'Cloze source removed; no placeholders remain.'
+          : 'Cloze source updated.',
+      )
+      return
+    } else if (editingCardId) {
+      const currentCard = data.flashcards.find(
+        (card) => card.id === editingCardId,
+      )
+      if (!currentCard) return
       const nextCards = data.flashcards.map((card) =>
         card.id === editingCardId
-          ? { ...card, question: cleanQuestion, answer: cleanAnswer }
+          ? {
+              ...card,
+              question: cleanQuestion,
+              answer: cleanAnswer,
+              sourceGroupId: undefined,
+            }
           : card,
       )
-      commitData({ ...data, flashcards: nextCards })
-      showNotice('Flashcard updated.')
+      const nextSources = currentCard.sourceGroupId
+        ? data.clozeSources
+            .map((source) =>
+              source.sourceGroupId === currentCard.sourceGroupId
+                ? {
+                    ...source,
+                    placeholders: source.placeholders.filter(
+                      (placeholder) => placeholder.cardId !== currentCard.id,
+                    ),
+                  }
+                : source,
+            )
+            .filter((source) => source.placeholders.length > 0)
+        : data.clozeSources
+      commitData({
+        ...data,
+        flashcards: nextCards,
+        clozeSources: nextSources,
+      })
+      showNotice(
+        currentCard.sourceGroupId
+          ? 'Flashcard updated and separated from its Cloze source.'
+          : 'Flashcard updated.',
+      )
     } else {
       if (!selectedDeck) return
       const now = new Date().toISOString()
@@ -326,29 +585,48 @@ function App() {
         }
 
         const sourceGroupId = crypto.randomUUID()
+        const occurrences: ClozePlaceholderOccurrence[] = []
         const generatedCards: Flashcard[] = parsed.placeholders.map(
-          (placeholder, index) => ({
-            id: crypto.randomUUID(),
-            deckId: selectedDeck.id,
-            question: makeClozeQuestion(
-              clozeText,
-              parsed.placeholders,
-              index,
-            ),
-            answer: placeholder.value,
-            box: 1,
-            nextReviewAt: now,
-            createdAt: now,
-            sourceGroupId,
-          }),
+          (placeholder, index) => {
+            const cardId = crypto.randomUUID()
+            occurrences.push({
+              id: crypto.randomUUID(),
+              value: placeholder.value,
+              cardId,
+            })
+            return {
+              id: cardId,
+              deckId: selectedDeck.id,
+              question: makeClozeQuestion(
+                clozeText,
+                parsed.placeholders,
+                index,
+              ),
+              answer: placeholder.value,
+              box: 1,
+              nextReviewAt: now,
+              createdAt: now,
+              sourceGroupId,
+            }
+          },
         )
         commitData({
           ...data,
           flashcards: [...data.flashcards, ...generatedCards],
+          clozeSources: [
+            ...data.clozeSources,
+            {
+              sourceGroupId,
+              deckId: selectedDeck.id,
+              text: clozeText,
+              placeholders: occurrences,
+            },
+          ],
         })
         showNotice(`Created ${generatedCards.length} Cloze flashcards.`)
         setShowCardForm(false)
         setEditingCardId(null)
+        setEditingClozeSourceId(null)
         setClozeText('')
         return
       }
@@ -379,6 +657,14 @@ function App() {
     commitData({
       ...data,
       flashcards: data.flashcards.filter((item) => item.id !== cardId),
+      clozeSources: data.clozeSources
+        .map((source) => ({
+          ...source,
+          placeholders: source.placeholders.filter(
+            (placeholder) => placeholder.cardId !== cardId,
+          ),
+        }))
+        .filter((source) => source.placeholders.length > 0),
       studySessions: data.studySessions.filter(
         (session) => !session.cardIds.includes(cardId),
       ),
@@ -389,6 +675,7 @@ function App() {
   function startOrResumeStudy(mode: StudySessionMode = 'normal') {
     if (activeSession) {
       setSelectedDeckId(activeSession.deckId)
+      setResultSessionId(null)
       showNotice('Resumed your unfinished study session.')
       return
     }
@@ -414,6 +701,7 @@ function App() {
         },
       ],
     })
+    setResultSessionId(null)
     setAnswerRevealed(false)
     setNotice('')
   }
@@ -427,7 +715,14 @@ function App() {
 
       const now = new Date()
       const nextIndex = activeSession.currentIndex + 1
-      const updatedSession = {
+      const reviewedCard = reviewFlashcard(
+        activeCard,
+        result,
+        data.settings,
+        now,
+      )
+      const isFinished = nextIndex >= activeSession.cardIds.length
+      const updatedSession: StudySession = {
         ...activeSession,
         currentIndex: nextIndex,
         answers: [
@@ -436,18 +731,17 @@ function App() {
             cardId: activeCard.id,
             result,
             answeredAt: now.toISOString(),
+            boxChanged: reviewedCard.box !== activeCard.box,
           },
         ],
-        status:
-          nextIndex >= activeSession.cardIds.length
-            ? ('finished' as const)
-            : ('in-progress' as const),
+        status: isFinished ? 'finished' : 'in-progress',
+        ...(isFinished ? { completedAt: now.toISOString() } : {}),
       }
       commitData({
         ...data,
         flashcards: data.flashcards.map((card) =>
           card.id === activeCard.id
-            ? reviewFlashcard(card, result, data.settings, now)
+            ? reviewedCard
             : card,
         ),
         studySessions: data.studySessions.map((session) =>
@@ -456,11 +750,33 @@ function App() {
       })
       setAnswerRevealed(false)
       if (updatedSession.status === 'finished') {
+        setResultSessionId(updatedSession.id)
         showNotice('Study session complete. Great work!')
       }
     },
     [activeCard, activeSession, data],
   )
+
+  function finishStudySession() {
+    if (!activeSession) return
+    if (activeCard) {
+      submittedCardRef.current = `${activeSession.id}:${activeSession.currentIndex}:${activeCard.id}`
+    }
+    const updatedSession: StudySession = {
+      ...activeSession,
+      status: 'finished',
+      completedAt: new Date().toISOString(),
+    }
+    commitData({
+      ...data,
+      studySessions: data.studySessions.map((session) =>
+        session.id === activeSession.id ? updatedSession : session,
+      ),
+    })
+    setResultSessionId(updatedSession.id)
+    setAnswerRevealed(false)
+    showNotice('Study session finished. Unanswered cards were left unchanged.')
+  }
 
   useEffect(() => {
     submitStudyAnswerRef.current = submitStudyAnswer
@@ -583,6 +899,9 @@ function App() {
     setSelectedDeckId(resumedDeckId)
     setAnswerRevealed(false)
     setShowCardForm(false)
+    setEditingCardId(null)
+    setEditingClozeSourceId(null)
+    setResultSessionId(getLatestFinishedSessionId(validation.state.studySessions))
     setStorageError(null)
     showNotice('Application data imported successfully.')
   }
@@ -599,20 +918,35 @@ function App() {
   const cardForm = (
     <form className="panel card-form" onSubmit={saveCard}>
       <div className="form-heading">
-        <h2>{editingCardId ? 'Edit flashcard' : 'New flashcard'}</h2>
+        <h2>
+          {editingClozeSourceId
+            ? 'Edit Cloze source'
+            : editingCardId
+              ? 'Edit flashcard'
+              : 'New flashcard'}
+        </h2>
         <button
           className="remove-button"
           type="button"
-          onClick={() => setShowCardForm(false)}
+          onClick={() => {
+            setShowCardForm(false)
+            setEditingCardId(null)
+            setEditingClozeSourceId(null)
+          }}
           aria-label="Close form"
         >
           ×
         </button>
       </div>
-      {!editingCardId && selectedDeck && (
+      {!editingCardId && !editingClozeSourceId && selectedDeck && (
         <p className="muted-copy">Adding this card to {selectedDeck.name}.</p>
       )}
-      {!editingCardId && (
+      {editingClozeSourceId && (
+        <p className="muted-copy">
+          Matching placeholders keep their review progress. Cards referenced by sessions are archived if removed.
+        </p>
+      )}
+      {!editingCardId && !editingClozeSourceId && (
         <div className="creation-mode-switch" role="group" aria-label="Flashcard type">
           <button
             type="button"
@@ -669,11 +1003,23 @@ function App() {
         </>
       )}
       <div className="form-actions">
-        <button className="secondary-button" type="button" onClick={() => setShowCardForm(false)}>
+        <button
+          className="secondary-button"
+          type="button"
+          onClick={() => {
+            setShowCardForm(false)
+            setEditingCardId(null)
+            setEditingClozeSourceId(null)
+          }}
+        >
           Cancel
         </button>
         <button className="primary-button" type="submit">
-          {editingCardId ? 'Save changes' : 'Create flashcard'}
+          {editingClozeSourceId
+            ? 'Update source'
+            : editingCardId
+              ? 'Save changes'
+              : 'Create flashcard'}
         </button>
       </div>
     </form>
@@ -770,7 +1116,9 @@ function App() {
             ) : (
               <ul className="deck-list">
                 {data.decks.map((deck) => {
-                  const cards = data.flashcards.filter((card) => card.deckId === deck.id)
+                  const cards = data.flashcards.filter(
+                    (card) => card.deckId === deck.id && !card.archived,
+                  )
                   const dueCount = getDueCards(cards, new Date()).length
                   return (
                     <li className="deck-item" key={deck.id}>
@@ -888,6 +1236,50 @@ function App() {
             </div>
           )}
 
+          {resultSession && resultStatistics && (
+            <section className="panel session-results" aria-label="Study session results">
+              <div className="session-results-heading">
+                <div>
+                  <p className="eyebrow">SESSION COMPLETE</p>
+                  <h2>
+                    {data.decks.find((deck) => deck.id === resultSession.deckId)?.name ??
+                      'Study session'}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  className="remove-button"
+                  onClick={() => setResultSessionId(null)}
+                  aria-label="Dismiss session results"
+                >
+                  ×
+                </button>
+              </div>
+              <dl className="session-statistics">
+                <div><dt>Correct</dt><dd>{resultStatistics.correct}</dd></div>
+                <div><dt>Incorrect</dt><dd>{resultStatistics.incorrect}</dd></div>
+                <div><dt>Success</dt><dd>{resultStatistics.successPercentage}%</dd></div>
+                <div><dt>Duration</dt><dd>{formatDuration(resultStatistics.durationMs)}</dd></div>
+                <div>
+                  <dt>Boxes changed</dt>
+                  <dd>
+                    {resultStatistics.boxChanges === null
+                      ? 'Not recorded'
+                      : resultStatistics.boxChanges}
+                  </dd>
+                </div>
+                {resultSession.mode === 'timed' && (
+                  <div><dt>Timed out</dt><dd>{resultStatistics.timedOut}</dd></div>
+                )}
+              </dl>
+              {resultStatistics.boxChanges === null && (
+                <p className="statistics-note">
+                  Box-change totals are unavailable for this older saved session.
+                </p>
+              )}
+            </section>
+          )}
+
           {activeSession && (
             <section className="study-card panel">
               <div className="study-card-topline">
@@ -911,6 +1303,13 @@ function App() {
                     {Math.min(activeSession.currentIndex + 1, activeSession.cardIds.length)}
                     <span> / {activeSession.cardIds.length}</span>
                   </span>
+                  <button
+                    className="finish-session-button"
+                    type="button"
+                    onClick={finishStudySession}
+                  >
+                    Finish early
+                  </button>
                 </div>
               </div>
               {activeCard ? (
@@ -970,7 +1369,7 @@ function App() {
                   <p className="eyebrow">YOUR LIBRARY</p>
                   <h1>All Flashcards</h1>
                   <p className="muted-copy">
-                    {data.flashcards.length} total · {dueCardIds.size} due for review
+                    {activeCards.length} total · {dueCardIds.size} due for review
                   </p>
                 </div>
                 <button
@@ -1014,9 +1413,9 @@ function App() {
               {visibleCards.length === 0 ? (
                 <div className="panel empty-state">
                   <div className="empty-illustration">⌕</div>
-                  <h2>{data.flashcards.length === 0 ? 'No flashcards yet' : 'No matching flashcards'}</h2>
+                  <h2>{activeCards.length === 0 ? 'No flashcards yet' : 'No matching flashcards'}</h2>
                   <p>
-                    {data.flashcards.length === 0
+                    {activeCards.length === 0
                       ? 'Create a deck and add a flashcard to see it here.'
                       : 'Try a different search or review-status filter.'}
                   </p>

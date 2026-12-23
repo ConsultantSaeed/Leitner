@@ -1,4 +1,5 @@
 import type {
+  ClozeSource,
   Deck,
   Flashcard,
   LeitnerBox,
@@ -17,7 +18,12 @@ export interface PersistedAppState {
   decks: Deck[]
   flashcards: Flashcard[]
   studySessions: StudySession[]
+  clozeSources: ClozeSource[]
   settings: Settings
+}
+
+type PersistedAppStateInput = Omit<PersistedAppState, 'clozeSources'> & {
+  clozeSources?: ClozeSource[]
 }
 
 export interface StorageAdapter {
@@ -65,6 +71,7 @@ export function createDefaultAppState(): PersistedAppState {
     decks: [],
     flashcards: [],
     studySessions: [],
+    clozeSources: [],
     settings: {
       testMode: false,
       testIntervalMinutes: 1,
@@ -192,12 +199,15 @@ export function saveAppState(
   return { ok: true }
 }
 
-function isPersistedAppState(value: unknown): value is PersistedAppState {
+function isPersistedAppState(value: unknown): value is PersistedAppStateInput {
   if (
     !isRecord(value) ||
     !Array.isArray(value.decks) ||
     !Array.isArray(value.flashcards) ||
     !Array.isArray(value.studySessions) ||
+    (value.clozeSources !== undefined &&
+      (!Array.isArray(value.clozeSources) ||
+        !value.clozeSources.every(isClozeSource))) ||
     !isSettings(value.settings) ||
     !value.decks.every(isDeck) ||
     !value.flashcards.every(isFlashcard) ||
@@ -211,11 +221,16 @@ function isPersistedAppState(value: unknown): value is PersistedAppState {
     value.flashcards.map((card) => [card.id, card]),
   )
   const sessionIds = new Set(value.studySessions.map((session) => session.id))
+  const clozeSources = value.clozeSources ?? []
+  const clozeSourceIds = new Set(
+    clozeSources.map((source) => source.sourceGroupId),
+  )
 
   if (
     deckIds.size !== value.decks.length ||
     flashcardsById.size !== value.flashcards.length ||
     sessionIds.size !== value.studySessions.length ||
+    clozeSourceIds.size !== clozeSources.length ||
     value.flashcards.some((card) => !deckIds.has(card.deckId))
   ) {
     return false
@@ -233,11 +248,35 @@ function isPersistedAppState(value: unknown): value is PersistedAppState {
       }) &&
       session.answers.every((answer) => session.cardIds.includes(answer.cardId))
     )
+  }) && clozeSources.every((source) => {
+    if (!deckIds.has(source.deckId)) return false
+
+    const occurrenceIds = new Set(
+      source.placeholders.map((placeholder) => placeholder.id),
+    )
+    const occurrenceCardIds = new Set(
+      source.placeholders.map((placeholder) => placeholder.cardId),
+    )
+
+    return (
+      occurrenceIds.size === source.placeholders.length &&
+      occurrenceCardIds.size === source.placeholders.length &&
+      source.placeholders.every((placeholder) => {
+        const card = flashcardsById.get(placeholder.cardId)
+        return (
+          card !== undefined &&
+          !card.archived &&
+          card.deckId === source.deckId &&
+          card.sourceGroupId === source.sourceGroupId &&
+          card.answer === placeholder.value
+        )
+      })
+    )
   })
 }
 
 function normalizePersistedAppState(
-  state: PersistedAppState,
+  state: PersistedAppStateInput,
 ): PersistedAppState {
   return {
     decks: state.decks.map(({ id, name, createdAt }) => ({
@@ -255,6 +294,7 @@ function normalizePersistedAppState(
         nextReviewAt,
         createdAt,
         sourceGroupId,
+        archived,
       }) => ({
         id,
         deckId,
@@ -264,6 +304,7 @@ function normalizePersistedAppState(
         nextReviewAt,
         createdAt,
         ...(sourceGroupId === undefined ? {} : { sourceGroupId }),
+        ...(archived === undefined ? {} : { archived }),
       }),
     ),
     studySessions: state.studySessions.map(
@@ -276,19 +317,34 @@ function normalizePersistedAppState(
         answers,
         status,
         startedAt,
+        completedAt,
       }) => ({
         id,
         deckId,
         mode,
         cardIds: [...cardIds],
         currentIndex,
-        answers: answers.map(({ cardId, result, answeredAt }) => ({
+        answers: answers.map(({ cardId, result, answeredAt, boxChanged }) => ({
           cardId,
           result,
           answeredAt,
+          ...(boxChanged === undefined ? {} : { boxChanged }),
         })),
         status,
         startedAt,
+        ...(completedAt === undefined ? {} : { completedAt }),
+      }),
+    ),
+    clozeSources: (state.clozeSources ?? []).map(
+      ({ sourceGroupId, deckId, text, placeholders }) => ({
+        sourceGroupId,
+        deckId,
+        text,
+        placeholders: placeholders.map(({ id, value, cardId }) => ({
+          id,
+          value,
+          cardId,
+        })),
       }),
     ),
     settings: {
@@ -318,7 +374,8 @@ function isFlashcard(value: unknown): value is Flashcard {
     isISO8601DateString(value.nextReviewAt) &&
     isISO8601DateString(value.createdAt) &&
     (value.sourceGroupId === undefined ||
-      isNonEmptyString(value.sourceGroupId))
+      isNonEmptyString(value.sourceGroupId)) &&
+    (value.archived === undefined || typeof value.archived === 'boolean')
   )
 }
 
@@ -337,7 +394,9 @@ function isStudySession(value: unknown): value is StudySession {
     !Array.isArray(value.answers) ||
     !value.answers.every(isStudyAnswer) ||
     !isStudySessionStatus(value.status) ||
-    !isISO8601DateString(value.startedAt)
+    !isISO8601DateString(value.startedAt) ||
+    (value.completedAt !== undefined &&
+      !isISO8601DateString(value.completedAt))
   ) {
     return false
   }
@@ -354,7 +413,26 @@ function isStudyAnswer(value: unknown): value is StudyAnswer {
     isRecord(value) &&
     isNonEmptyString(value.cardId) &&
     isStudyAnswerResult(value.result) &&
-    isISO8601DateString(value.answeredAt)
+    isISO8601DateString(value.answeredAt) &&
+    (value.boxChanged === undefined || typeof value.boxChanged === 'boolean')
+  )
+}
+
+function isClozeSource(value: unknown): value is ClozeSource {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.sourceGroupId) &&
+    isNonEmptyString(value.deckId) &&
+    isNonEmptyString(value.text) &&
+    Array.isArray(value.placeholders) &&
+    value.placeholders.length > 0 &&
+    value.placeholders.every(
+      (placeholder) =>
+        isRecord(placeholder) &&
+        isNonEmptyString(placeholder.id) &&
+        isNonEmptyString(placeholder.value) &&
+        isNonEmptyString(placeholder.cardId),
+    )
   )
 }
 
